@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const http = require("http");
 const store = require("./store");
 const { SharkClient, sharkError, disconnectOnFlattenError } = require("./shark");
-const { rebalanceAccount, flattenAccount, runDue, isRunning, equityOf, unrealisedOf } = require("./rebalance");
+const { rebalanceAccount, flattenAccount, runDue, isRunning, equityOf } = require("./rebalance");
 const { loadPortfolio, quotes } = require("./portfolio");
 
 const port = Number(process.env.PORT) || 3000;
@@ -69,23 +69,6 @@ function clientIp(req) {
   return req.socket.remoteAddress || "unknown";
 }
 
-async function sharkUnrealized(accountId) {
-  try {
-    const row = await store.getAccount(accountId);
-    if (!row) return null;
-    const client = new SharkClient(row.api_key, await store.secretOf(row));
-    const wallet = await Promise.race([
-      client.get("/v1/wallet/futures-wallet/details", { marginAsset: "INR" }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 8000)),
-    ]);
-    const error = sharkError(wallet);
-    if (error) return null;
-    return unrealisedOf(wallet.body || {});
-  } catch {
-    return null;
-  }
-}
-
 async function livePositions(row) {
   const client = new SharkClient(row.api_key, await store.secretOf(row));
   const response = await client.get("/v1/positions/OPEN", { sortOrder: "desc", pageSize: "100" });
@@ -137,15 +120,10 @@ async function handle(req, res) {
   }
 
   if (req.method === "GET" && path === "/admin/overview") {
-    const overview = await store.adminOverview();
-    // `unrealized` is informational only. Do NOT add it to pnl: recorded equity is
-    // walletBalance + unrealised PnL (equityOf), so pnl already includes it.
-    await Promise.all(overview.rows.map(async (account) => {
-      account.unrealized = await sharkUnrealized(account.id);
-    }));
-    const marks = overview.rows.map((row) => row.unrealized).filter((value) => value != null);
-    overview.unrealized = marks.length ? marks.reduce((sum, value) => sum + value, 0) : null;
-    sendJson(res, 200, overview);
+    // Stored totals only. A live wallet read per account was taking the request
+    // past the admin page's 25 second limit, so the page showed Shark as down.
+    // Recorded equity already includes unrealised PnL, so this does not change pnl.
+    sendJson(res, 200, await store.adminOverview());
     return;
   }
 

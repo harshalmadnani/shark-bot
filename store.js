@@ -86,6 +86,8 @@ async function migrate() {
   `);
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_book_at ON activity (book, at DESC)");
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_at ON activity (account_id, at DESC)");
+  await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_equity ON activity (account_id, at) WHERE equity IS NOT NULL");
+  await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_orders ON activity (account_id) INCLUDE (notional_usd) WHERE kind = 'order' AND ok IS TRUE");
 }
 
 function num(value) {
@@ -154,23 +156,46 @@ function numOrNull(value) {
 /** Connected accounts and their recorded book, without keys or secrets. */
 async function adminOverview() {
   const result = await getPool().query(`
+    WITH first_equity AS (
+      SELECT DISTINCT ON (account_id) account_id, equity AS start_equity
+      FROM activity
+      WHERE equity IS NOT NULL
+      ORDER BY account_id, at ASC
+    ),
+    baseline AS (
+      SELECT DISTINCT ON (account_id) account_id, equity AS start_equity
+      FROM activity
+      WHERE kind = 'baseline_reset' AND equity IS NOT NULL
+      ORDER BY account_id, at DESC
+    ),
+    last_equity AS (
+      SELECT DISTINCT ON (account_id) account_id, equity AS aum
+      FROM activity
+      WHERE equity IS NOT NULL
+      ORDER BY account_id, at DESC
+    ),
+    volume AS (
+      SELECT account_id, SUM(notional_usd)::float8 AS volume
+      FROM activity
+      WHERE kind = 'order' AND ok IS TRUE
+      GROUP BY account_id
+    )
     SELECT a.id,
            a.owner_id,
            a.owner_email,
            COALESCE(NULLIF(a.book, ''), 'alpha') AS book,
            a.halted,
            a.last_run_at,
-           COALESCE(SUM(act.notional_usd) FILTER (WHERE act.kind = 'order' AND act.ok IS TRUE), 0)::float8 AS volume,
-           -- Start = the latest 'baseline_reset' row (scripts/reset-equity-baseline.js), else the first equity row.
-           COALESCE(
-             (SELECT equity FROM activity WHERE account_id = a.id AND kind = 'baseline_reset' AND equity IS NOT NULL ORDER BY at DESC LIMIT 1),
-             (SELECT equity FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at ASC LIMIT 1)
-           ) AS start_equity,
-           (SELECT equity FROM activity WHERE account_id = a.id AND equity IS NOT NULL ORDER BY at DESC LIMIT 1) AS aum
+           COALESCE(v.volume, 0)::float8 AS volume,
+           -- Start = the latest baseline_reset row, else the first equity row.
+           COALESCE(b.start_equity, f.start_equity) AS start_equity,
+           l.aum
     FROM accounts a
-    LEFT JOIN activity act ON act.account_id = a.id
-    GROUP BY a.id
-    ORDER BY MIN(a.created_at) ASC
+    LEFT JOIN baseline b ON b.account_id = a.id
+    LEFT JOIN first_equity f ON f.account_id = a.id
+    LEFT JOIN last_equity l ON l.account_id = a.id
+    LEFT JOIN volume v ON v.account_id = a.id
+    ORDER BY a.created_at ASC
   `);
   const rows = result.rows.map((row) => {
     const volume = Number(row.volume) || 0;
