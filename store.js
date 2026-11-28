@@ -66,6 +66,9 @@ async function migrate() {
   await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS book TEXT");
   await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS owner_id TEXT");
   await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS owner_email TEXT");
+  // The engine book (its decisionDate) this account last finished trading without errors. An account
+  // is due until it matches the current book, so a new book is traded even after a run the same day.
+  await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_book_date TEXT");
   await getPool().query(`
     CREATE TABLE IF NOT EXISTS activity (
       id BIGSERIAL PRIMARY KEY,
@@ -260,7 +263,7 @@ async function saveAccount(apiKey, apiSecret, meta = {}) {
     await getPool().query(
       `UPDATE accounts
        SET secret_ciphertext = $2, secret_iv = $3, secret_tag = $4,
-           halted = FALSE, peak_equity = NULL, last_rebalance_day = NULL, last_error = NULL,
+           halted = FALSE, peak_equity = NULL, last_rebalance_day = NULL, last_book_date = NULL, last_error = NULL,
            book = COALESCE($5, book), owner_id = COALESCE($6, owner_id),
            owner_email = COALESCE($7, owner_email)
        WHERE id = $1`,
@@ -306,13 +309,28 @@ async function listTradable() {
   return result.rows;
 }
 
+/** fields.lastBookDate: set only when the run for that book finished; left out or null keeps the old value. */
 async function markRun(id, fields) {
   await getPool().query(
     `UPDATE accounts
-     SET peak_equity = $2, last_rebalance_day = $3, halted = $4, last_error = $5, last_run_at = NOW()
+     SET peak_equity = $2, last_rebalance_day = $3, halted = $4, last_error = $5, last_run_at = NOW(),
+         last_book_date = COALESCE($6, last_book_date)
      WHERE id = $1`,
-    [id, fields.peakEquity, fields.lastRebalanceDay, fields.halted, fields.lastError]
+    [id, fields.peakEquity, fields.lastRebalanceDay, fields.halted, fields.lastError, fields.lastBookDate ?? null]
   );
+}
+
+/**
+ * Every contract the bot has filled an order in on this account. These are the bot's own coins
+ * besides the old fixed universe: a coin it opened from an engine book is closed once it leaves
+ * the book. Positions in any other contract stay the user's own and are never touched.
+ */
+async function tradedSymbols(accountId) {
+  const result = await getPool().query(
+    "SELECT DISTINCT symbol FROM activity WHERE account_id = $1 AND kind = 'order' AND ok IS TRUE AND symbol IS NOT NULL",
+    [accountId]
+  );
+  return result.rows.map((row) => row.symbol);
 }
 
 async function deleteAccount(id) {
@@ -327,6 +345,7 @@ function publicAccount(row) {
     apiKeyHint: key.length > 8 ? `${key.slice(0, 4)}…${key.slice(-4)}` : "••••",
     halted: row.halted,
     lastRebalanceDay: row.last_rebalance_day,
+    lastBookDate: row.last_book_date || null,
     lastRunAt: row.last_run_at,
     lastError: row.last_error,
     peakEquity: row.peak_equity,
@@ -343,6 +362,7 @@ module.exports = {
   secretOf,
   listTradable,
   markRun,
+  tradedSymbols,
   deleteAccount,
   publicAccount,
   recordActivity,

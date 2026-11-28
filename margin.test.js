@@ -6,6 +6,9 @@ const { EventEmitter } = require("events");
 const store = require("./store");
 const { UNIVERSE } = require("./book");
 const rb = require("./rebalance");
+const { serveBook, engineBook, LEGACY_BOOK } = require("./fake_engine");
+
+serveBook(engineBook(LEGACY_BOOK));
 
 const ID = "4d39ae0d-1111-2222-3333-444455556666";
 const DAY = 86_400_000;
@@ -75,6 +78,7 @@ function account() {
   const row = { id: ID, book: "moon", owner_id: "did:privy:x", api_key: "FAKEKEYFAKEKEYFAKE", peak_equity: 100000, last_rebalance_day: null, halted: false };
   store.getAccount = async () => ({ ...row });
   store.secretOf = async () => "FAKESECRETFAKESECRET";
+  store.tradedSymbols = async () => [];
   store.recordActivity = async () => {};
   store.markRun = async (id, m) => Object.assign(row, { last_rebalance_day: m.lastRebalanceDay, last_error: m.lastError });
   return row;

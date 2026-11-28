@@ -1,11 +1,23 @@
-const { UNIVERSE, RULES, targetWeights, grossOf, leverageForGross, shouldHalt, roundQty } = require("./book");
+const { UNIVERSE, RULES, grossOf, leverageForGross, shouldHalt, roundQty } = require("./book");
 const { SharkClient, sharkError, requestJson } = require("./shark");
+const engine = require("./engine");
 const store = require("./store");
 
 const running = new Set();
 
-/** The only contracts the bot trades or closes. Anything else on the account is the user's own. */
+/**
+ * The old fixed Momentum Rider universe. The weights now come from the engine's book, but these
+ * stay the bot's own coins so positions opened before the switch are still managed and closed.
+ */
 const BOOK_SYMBOLS = new Set(UNIVERSE.map((coin) => `${coin}USDT`));
+
+/**
+ * The contracts the bot may trade or close on this account: the old universe plus every contract it
+ * has filled an order in (coins opened from engine books). Anything else is the user's own.
+ */
+async function ownSymbols(accountId) {
+  return new Set([...BOOK_SYMBOLS, ...(await store.tradedSymbols(accountId))]);
+}
 
 function utcDay(date = new Date()) {
   return date.toISOString().slice(0, 10);
@@ -49,8 +61,8 @@ async function exchangeInfo() {
   return { contracts, rate };
 }
 
-async function dailyHistory(coin) {
-  const body = JSON.stringify({ pair: `${coin}USDT`, interval: "1d", limit: 400 });
+async function dailyHistory(symbol) {
+  const body = JSON.stringify({ pair: symbol, interval: "1d", limit: 400 });
   const response = await requestJson(
     "POST",
     "/v1/market/klines?priceType=LAST_PRICE",
@@ -62,7 +74,7 @@ async function dailyHistory(coin) {
     body
   );
   if (response.status >= 400 || !Array.isArray(response.body)) {
-    throw new Error(sharkError(response) || `No daily candles for ${coin}`);
+    throw new Error(sharkError(response) || `No daily candles for ${symbol}`);
   }
   const now = Date.now();
   const bars = [];
@@ -77,7 +89,15 @@ async function dailyHistory(coin) {
       close,
     });
   }
-  return { coin, bars };
+  return { symbol, bars };
+}
+
+/** The last completed daily close in USDT, the price the run sizes with. Throws when there is none. */
+async function lastClose(symbol) {
+  const { bars } = await dailyHistory(symbol);
+  const last = bars[bars.length - 1];
+  if (!last || !(last.close > 0)) throw new Error(`No daily candles for ${symbol}`);
+  return last.close;
 }
 
 /** A number only when the field really holds one: null, "", missing or non-numeric give NaN, never 0. */
@@ -193,8 +213,8 @@ function track(row, fields) {
   });
 }
 
-async function place(client, symbol, delta, precision, reduceOnly = false) {
-  if (!BOOK_SYMBOLS.has(symbol)) throw new Error(`${symbol}: not a book coin, refusing to trade it`);
+async function place(client, symbol, delta, precision, reduceOnly, allowed) {
+  if (!allowed || !allowed.has(symbol)) throw new Error(`${symbol}: not a book coin, refusing to trade it`);
   const quantity = roundQty(Math.abs(delta), precision);
   if (!(quantity > 0)) return null;
   const response = await client.post("/v1/order/place-order", {
@@ -216,15 +236,15 @@ async function place(client, symbol, delta, precision, reduceOnly = false) {
 }
 
 /**
- * Closes the book's own coins, reduce-only. Positions in any other contract belong to the user
- * and are left alone. Every coin is attempted; failures are collected and thrown together.
+ * Closes the bot's own coins (see ownSymbols), reduce-only. Positions in any other contract belong
+ * to the user and are left alone. Every coin is attempted; failures are collected and thrown together.
  */
-async function flatten(client, info, row) {
+async function flatten(client, info, row, own) {
   const positions = await openPositions(client);
   const orders = [];
   const failures = [];
   for (const [symbol, qty] of positions) {
-    if (qty === 0 || !BOOK_SYMBOLS.has(symbol)) continue;
+    if (qty === 0 || !own.has(symbol)) continue;
     const contract = info.contracts.get(symbol);
     const precision = contract ? contract.quantityPrecision : 0;
     const minQty = contract ? contract.minQty : 0;
@@ -232,7 +252,7 @@ async function flatten(client, info, row) {
     if (!(quantity > 0) || quantity < minQty) continue;
     const side = qty > 0 ? "SELL" : "BUY";
     try {
-      orders.push(await place(client, symbol, -qty, precision, true));
+      orders.push(await place(client, symbol, -qty, precision, true, own));
       await track(row, { kind: "order", symbol, side, quantity, ok: true, detail: "flatten" });
     } catch (error) {
       failures.push(error.message);
@@ -244,7 +264,12 @@ async function flatten(client, info, row) {
   return orders.filter(Boolean);
 }
 
-async function rebalanceAccount(id) {
+/**
+ * One account's daily run against the engine's book. `book` is the pass's book (runDue fetches it
+ * once); without one (a new connection) it is fetched here. A book that is missing, unusable or not
+ * for today trades nothing and leaves the day open, so the 15-minute loop tries again.
+ */
+async function rebalanceAccount(id, { book: passBook = null } = {}) {
   if (running.has(id)) {
     await store.recordActivity({ accountId: id, kind: "skip", ok: false, detail: "already running" });
     return { skipped: true };
@@ -254,7 +279,18 @@ async function rebalanceAccount(id) {
   try {
     const row = await store.getAccount(id);
     if (!row) return { missing: true };
-    await track(row, { kind: "rebalance", ok: true, detail: "started" });
+    const loaded = passBook
+      ? passBook.tradeDate === today
+        ? { book: passBook }
+        : { skip: `engine book not ready yet: tradeDate ${passBook.tradeDate}, today ${today}` }
+      : await engine.bookForDay(today);
+    if (loaded.skip) {
+      console.log(`rebalance ${id} skipped: ${loaded.skip}`);
+      await track(row, { kind: "skip", ok: false, detail: loaded.skip });
+      return { skipped: true, reason: loaded.skip };
+    }
+    const book = loaded.book;
+    await track(row, { kind: "rebalance", ok: true, detail: `started book=${book.version} ${book.tradeDate} mode=${book.mode}` });
     const client = new SharkClient(row.api_key, await store.secretOf(row));
     const wallet = await client.get("/v1/wallet/futures-wallet/details", { marginAsset: "INR" });
     const walletError = sharkError(wallet);
@@ -269,8 +305,10 @@ async function rebalanceAccount(id) {
       return { halted: true };
     }
 
+    const own = await ownSymbols(id);
+
     if (shouldHalt(equity, peak)) {
-      await flatten(client, info, row);
+      await flatten(client, info, row, own);
       await store.markRun(id, {
         peakEquity: peak,
         lastRebalanceDay: today,
@@ -281,29 +319,63 @@ async function rebalanceAccount(id) {
       return { halted: true, equity };
     }
 
-    const histories = await mapPool(UNIVERSE, 4, dailyHistory);
-    const book = targetWeights(histories);
-    const prices = new Map(histories.map((coin) => {
-      const last = coin.bars[coin.bars.length - 1];
-      return [coin.coin, last ? last.close : null];
-    }));
+    if (book.mode === "hold") {
+      // The engine says keep what is held: no orders, and the day is done.
+      await store.markRun(id, { peakEquity: peak, lastRebalanceDay: today, halted: false, lastError: null, lastBookDate: book.decisionDate });
+      await track(row, { kind: "hold", equity, ok: true, detail: `engine book ${book.tradeDate} says hold` });
+      console.log(`rebalance ${id} hold`);
+      return { date: book.tradeDate, mode: book.mode, weights: book.weights, equity, errors: [] };
+    }
+
+    // Book coins to Shark symbols. A coin Shark does not list is skipped; the other weights are
+    // kept as they are, not renormalised. "flatten" targets zero for everything.
+    const targets = new Map();
+    if (book.mode !== "flatten") {
+      for (const [coin, weight] of Object.entries(book.weights)) {
+        const symbol = engine.sharkSymbol(coin, info.contracts);
+        if (!symbol) {
+          console.error(`rebalance ${id} ${coin}: not listed on Shark, skipped`);
+          await track(row, { kind: "skip", symbol: coin, equity, ok: false, detail: "book coin not listed on Shark" });
+          continue;
+        }
+        targets.set(symbol, (targets.get(symbol) || 0) + weight);
+      }
+    }
+
     const positions = await openPositions(client);
+    // Every book coin plus every held coin of the bot's own: one no longer in the book goes to zero.
+    const held = [...positions].filter(([symbol, qty]) => qty !== 0 && own.has(symbol)).map(([symbol]) => symbol);
+    const symbols = [...new Set([...targets.keys(), ...held])];
+    const allowed = new Set(symbols);
+    const priced = await mapPool(symbols, 4, async (symbol) => {
+      try {
+        return [symbol, await lastClose(symbol)];
+      } catch {
+        return [symbol, null];
+      }
+    });
+    const prices = new Map(priced);
     const leverage = leverageForGross(grossOf(book.weights), 100);
     const errors = [];
     const marginState = { mode: "CROSS" };
 
-    // Plan every book coin first, as reduce-only reductions and opening increases, so that all
-    // reductions go out before any increase. Coins outside the book are never looked at.
+    // Plan every coin first, as reduce-only reductions and opening increases, so that all
+    // reductions go out before any increase. The user's own coins are never looked at.
     const reductions = [];
     const increases = [];
-    for (const symbol of BOOK_SYMBOLS) {
-      const coin = symbol.slice(0, -4);
+    for (const symbol of symbols) {
       const contract = info.contracts.get(symbol);
-      const price = prices.get(coin);
+      const price = prices.get(symbol);
       const current = positions.get(symbol) || 0;
-      const weight = book.weights[coin] || 0;
+      const weight = targets.get(symbol) || 0;
+      if (!(price > 0)) {
+        errors.push(`${symbol}: no price, not traded`);
+        await track(row, { kind: "skip", symbol, equity, ok: false, detail: "no price" });
+        continue;
+      }
+      // Equity is INR, the price USDT: weight x INR / (USDT per coin x INR per USDT) = coins.
       let target = 0;
-      if (weight !== 0 && price > 0 && equity > 0) {
+      if (weight !== 0 && equity > 0) {
         target = (weight * equity) / (price * info.rate);
       }
       const precision = contract ? contract.quantityPrecision : 0;
@@ -315,7 +387,7 @@ async function rebalanceAccount(id) {
       if (!(quantity > 0)) continue;
       const side = delta > 0 ? "BUY" : "SELL";
       const closing = roundedTarget === 0;
-      const notionalUsdt = quantity * (price || 0);
+      const notionalUsdt = quantity * price;
       const notionalInr = notionalUsdt * info.rate;
       const base = { symbol, contract, price, precision, minQty, equity };
       if (!closing && notionalInr <= equity * RULES.rebalanceBand) {
@@ -331,7 +403,12 @@ async function rebalanceAccount(id) {
         reductions.push({ ...base, delta: reduceDelta, closing: closing || flips });
       }
       const opening = closing || shrinking ? 0 : flips ? roundedTarget : delta;
-      if (opening !== 0) increases.push({ ...base, delta: opening });
+      if (opening !== 0 && book.mode === "reduce_only") {
+        // Reduce-only day: shrink toward the target, never open, grow or flip.
+        await track(row, { kind: "skip", symbol, side: opening > 0 ? "BUY" : "SELL", quantity: roundQty(Math.abs(opening), precision), price, equity, ok: false, detail: "reduce-only book: no increase" });
+      } else if (opening !== 0) {
+        increases.push({ ...base, delta: opening });
+      }
     }
 
     for (const leg of reductions) {
@@ -353,7 +430,7 @@ async function rebalanceAccount(id) {
       }
       try {
         // A reduction needs no leverage change, so the user's leverage settings are not touched for it.
-        await place(client, symbol, delta, precision, true);
+        await place(client, symbol, delta, precision, true, allowed);
         await track(row, { ...orderFields, ok: true, detail: "reduce-only" });
       } catch (error) {
         errors.push(error.message);
@@ -387,7 +464,7 @@ async function rebalanceAccount(id) {
           await sleep(150);
           continue;
         }
-        await place(client, symbol, delta, precision, false);
+        await place(client, symbol, delta, precision, false, allowed);
         await track(row, { ...orderFields, ok: true, detail: null });
       } catch (error) {
         errors.push(error.message);
@@ -401,15 +478,17 @@ async function rebalanceAccount(id) {
       lastRebalanceDay: errors.length ? row.last_rebalance_day : today,
       halted: false,
       lastError: errors.length ? errors.join("; ") : null,
+      // Same rule as the day marker: the book counts as traded only when the run had no errors.
+      lastBookDate: errors.length ? null : book.decisionDate,
     });
-    console.log(`rebalance ${id} mode=${marginState.mode} errors=${errors.length}`);
+    console.log(`rebalance ${id} book=${book.tradeDate} ${book.mode} mode=${marginState.mode} errors=${errors.length}`);
     await track(row, {
       kind: "rebalance",
       equity,
       ok: errors.length === 0,
-      detail: `finished mode=${marginState.mode} errors=${errors.length}`,
+      detail: `finished book=${book.tradeDate} ${book.mode} mode=${marginState.mode} errors=${errors.length}`,
     });
-    return { date: book.date, weights: book.weights, equity, errors };
+    return { date: book.tradeDate, mode: book.mode, weights: book.weights, equity, errors };
   } catch (error) {
     console.error(`rebalance ${id} failed: ${error.message}`);
     const saved = await store.getAccount(id).catch(() => null);
@@ -431,16 +510,28 @@ async function flattenAccount(id) {
   if (!row) return { missing: true };
   const client = new SharkClient(row.api_key, await store.secretOf(row));
   const info = await exchangeInfo();
-  await flatten(client, info, row);
+  await flatten(client, info, row, await ownSymbols(id));
   return { flattened: true };
 }
 
+/**
+ * Due = has not yet finished trading the current book (last_book_date differs from its
+ * decisionDate), so a new book is traded even by accounts that already ran today. The book is
+ * fetched once per pass. Missing, unusable or not for today: nothing is traded and nothing is
+ * marked, so the next pass (15 minutes) tries again.
+ */
 async function runDue() {
   const today = utcDay();
   const accounts = await store.listTradable();
-  const due = accounts.filter((account) => account.last_rebalance_day !== today);
-  console.log(`rebalance due ${due.length}`);
-  for (const account of due) await rebalanceAccount(account.id);
+  if (!accounts.length) return;
+  const { book, skip } = await engine.bookForDay(today);
+  if (skip) {
+    console.log(`rebalance pass skipped: ${skip}`);
+    return;
+  }
+  const due = accounts.filter((account) => account.last_book_date !== book.decisionDate);
+  console.log(`rebalance due ${due.length} book=${book.decisionDate}`);
+  for (const account of due) await rebalanceAccount(account.id, { book });
 }
 
 function isRunning(id) {
