@@ -265,11 +265,12 @@ async function flatten(client, info, row, own) {
 }
 
 /**
- * One account's daily run against the engine's book. `book` is the pass's book (runDue fetches it
- * once); without one (a new connection) it is fetched here. A book that is missing, unusable or not
- * for today trades nothing and leaves the day open, so the 15-minute loop tries again.
+ * One account's daily run against the engine's book. `book` is the pass's book, or `skip` the
+ * pass's reason for having none (runDue fetches it once); with neither (a new connection) it is
+ * fetched here. The 75% drawdown stop runs either way. Without a usable book for today nothing else
+ * is traded and nothing is marked, so the 15-minute loop tries again.
  */
-async function rebalanceAccount(id, { book: passBook = null } = {}) {
+async function rebalanceAccount(id, { book: passBook = null, skip: passSkip = null } = {}) {
   if (running.has(id)) {
     await store.recordActivity({ accountId: id, kind: "skip", ok: false, detail: "already running" });
     return { skipped: true };
@@ -279,18 +280,15 @@ async function rebalanceAccount(id, { book: passBook = null } = {}) {
   try {
     const row = await store.getAccount(id);
     if (!row) return { missing: true };
-    const loaded = passBook
-      ? passBook.tradeDate === today
-        ? { book: passBook }
-        : { skip: `engine book not ready yet: tradeDate ${passBook.tradeDate}, today ${today}` }
-      : await engine.bookForDay(today);
-    if (loaded.skip) {
-      console.log(`rebalance ${id} skipped: ${loaded.skip}`);
-      await track(row, { kind: "skip", ok: false, detail: loaded.skip });
-      return { skipped: true, reason: loaded.skip };
-    }
-    const book = loaded.book;
-    await track(row, { kind: "rebalance", ok: true, detail: `started book=${book.version} ${book.tradeDate} mode=${book.mode}` });
+    const loaded = passSkip
+      ? { skip: passSkip }
+      : passBook
+        ? passBook.tradeDate === today
+          ? { book: passBook }
+          : { skip: `engine book not ready yet: tradeDate ${passBook.tradeDate}, today ${today}` }
+        : await engine.bookForDay(today);
+    const book = loaded.book || null;
+    await track(row, { kind: "rebalance", ok: true, detail: book ? `started book=${book.version} ${book.tradeDate} mode=${book.mode}` : "started, drawdown check only" });
     const client = new SharkClient(row.api_key, await store.secretOf(row));
     const wallet = await client.get("/v1/wallet/futures-wallet/details", { marginAsset: "INR" });
     const walletError = sharkError(wallet);
@@ -317,6 +315,13 @@ async function rebalanceAccount(id, { book: passBook = null } = {}) {
       });
       await track(row, { kind: "halt", equity, ok: true, detail: "75% drawdown" });
       return { halted: true, equity };
+    }
+
+    if (!book) {
+      // The drawdown stop has run; trading waits for the book.
+      console.log(`rebalance ${id} skipped: ${loaded.skip}`);
+      await track(row, { kind: "skip", equity, ok: false, detail: loaded.skip });
+      return { skipped: true, reason: loaded.skip, equity };
     }
 
     if (book.mode === "hold") {
@@ -517,8 +522,8 @@ async function flattenAccount(id) {
 /**
  * Due = has not yet finished trading the current book (last_book_date differs from its
  * decisionDate), so a new book is traded even by accounts that already ran today. The book is
- * fetched once per pass. Missing, unusable or not for today: nothing is traded and nothing is
- * marked, so the next pass (15 minutes) tries again.
+ * fetched once per pass. Missing, unusable or not for today: only the drawdown stop runs, nothing
+ * else is traded and nothing is marked, so the next pass (15 minutes) tries again.
  */
 async function runDue() {
   const today = utcDay();
@@ -526,7 +531,11 @@ async function runDue() {
   if (!accounts.length) return;
   const { book, skip } = await engine.bookForDay(today);
   if (skip) {
-    console.log(`rebalance pass skipped: ${skip}`);
+    // No trading this pass, but the drawdown stop still runs, for the accounts that have not run
+    // today (the rule from before the engine book).
+    const check = accounts.filter((account) => account.last_rebalance_day !== today);
+    console.log(`rebalance pass skipped: ${skip}; drawdown check for ${check.length}`);
+    for (const account of check) await rebalanceAccount(account.id, { skip });
     return;
   }
   const due = accounts.filter((account) => account.last_book_date !== book.decisionDate);

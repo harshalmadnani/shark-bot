@@ -296,16 +296,39 @@ test("due means not yet traded this book: an account that ran today without a bo
   assert.equal(state.orders.length, sent);
 });
 
-test("a pass with no usable book touches no account", async () => {
+test("no book, equity below the halt line: the account is halted and flattened over its own coins only", async () => {
   const server = serveBook(engineBook(REAL));
-  server.status = 404;
-  server.body = { code: "NO_BOOK" };
-  const state = exchange();
-  const db = accounts();
-  const seen = [];
-  store.getAccount = async (id) => { seen.push(id); return null; };
+  server.status = 503;
+  server.body = { code: "BOOK_UNUSABLE" };
+  // Peak 100000 INR, equity 20000: an 80% drawdown.
+  const state = exchange({ wallet: { walletBalance: "20000" }, positions: [pos("BTCUSDT", -0.5), pos("VVVUSDT", 30), pos("XYZUSDT", 7)] });
+  const db = accounts([{ peak_equity: 100000 }], { traded: ["VVVUSDT"] });
   await rb.runDue();
-  assert.deepEqual(seen, []);
-  assert.equal(state.calls.length, 0);
-  assert.equal(db.row().last_book_date, null);
+  assert.equal(db.row().halted, true);
+  assert.equal(state.signed("BTCUSDT"), 0);
+  assert.equal(state.signed("VVVUSDT"), 0);
+  assert.equal(state.signed("XYZUSDT"), 7, "the user's own position is untouched");
+  assert.ok(state.orders.length === 2 && state.orders.every((o) => o.reduceOnly === true));
+  assert.ok(db.activity.some((a) => a.kind === "halt" && a.ok === true));
+});
+
+test("no book, equity fine: the drawdown check runs but nothing is traded or marked", async () => {
+  const yesterday = new Date(Date.now() - DAY).toISOString().slice(0, 10);
+  serveBook(engineBook(REAL, { tradeDate: yesterday })); // not ready yet
+  const state = exchange({ positions: [pos("BTCUSDT", -0.5)] });
+  const db = accounts([
+    { id: ID, last_rebalance_day: null },
+    { id: OTHER, last_rebalance_day: today() }, // ran today: not checked again
+  ]);
+  const seen = [];
+  const getAccount = store.getAccount;
+  store.getAccount = async (id) => { seen.push(id); return getAccount(id); };
+  await rb.runDue();
+  assert.deepEqual([...new Set(seen)], [ID]);
+  assert.ok(state.calls.includes("/v1/wallet/futures-wallet/details"), "equity was read");
+  assert.equal(state.orders.length, 0);
+  assert.equal(db.row(ID).halted, false);
+  assert.equal(db.row(ID).last_rebalance_day, null);
+  assert.equal(db.row(ID).last_book_date, null);
+  assert.ok(db.activity.some((a) => a.kind === "skip" && /not ready yet/.test(a.detail)));
 });
