@@ -547,4 +547,4 @@ function isRunning(id) {
   return running.has(id);
 }
 
-module.exports = { rebalanceAccount, flattenAccount, runDue, isRunning, utcDay, equityOf, unrealisedOf, BOOK_SYMBOLS, setLeverage, leverageLocked };
+module.exports = { rebalanceAccount, flattenAccount, runDue, isRunning, utcDay, equityOf, unrealisedOf, exchangeInfo, BOOK_SYMBOLS, setLeverage, leverageLocked };

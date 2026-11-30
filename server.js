@@ -3,13 +3,26 @@ const http = require("http");
 const store = require("./store");
 const { createOverviewCache } = require("./overview");
 const { SharkClient, sharkError, disconnectOnFlattenError } = require("./shark");
-const { rebalanceAccount, flattenAccount, runDue, isRunning, equityOf } = require("./rebalance");
+const { rebalanceAccount, flattenAccount, runDue, isRunning, equityOf, exchangeInfo } = require("./rebalance");
 const { loadPortfolio, quotes } = require("./portfolio");
 
 const port = Number(process.env.PORT) || 3000;
 const hits = new Map();
 const overview = createOverviewCache(() => store.adminOverview());
 const OVERVIEW_REFRESH_MS = 60 * 1000;
+const pnl = createOverviewCache(loadAdminPnl);
+const PNL_REFRESH_MS = 5 * 60 * 1000;
+
+async function loadAdminPnl() {
+  let rate = 102;
+  try {
+    const info = await exchangeInfo();
+    if (Number(info.rate) > 0) rate = Number(info.rate);
+  } catch (error) {
+    console.error("pnl rate", error instanceof Error ? error.message : "failed");
+  }
+  return store.adminPnl(rate);
+}
 
 function warmOverview() {
   overview.refresh().then((result) => {
@@ -19,6 +32,17 @@ function warmOverview() {
     }
     const accounts = result.body && typeof result.body.accounts === "number" ? result.body.accounts : 0;
     console.log(`overview cached ${accounts} accounts in ${result.ms}ms`);
+  });
+}
+
+function warmPnl() {
+  pnl.refresh().then((result) => {
+    if (!result.ok) {
+      console.error("pnl", result.error instanceof Error ? result.error.message : "failed");
+      return;
+    }
+    const rows = result.body && Array.isArray(result.body.rows) ? result.body.rows.length : 0;
+    console.log(`pnl cached ${rows} accounts in ${result.ms}ms`);
   });
 }
 
@@ -143,6 +167,19 @@ async function handle(req, res) {
     if (!cached) {
       warmOverview();
       sendJson(res, 503, { error: "Overview is loading" });
+      return;
+    }
+    sendJson(res, 200, cached);
+    return;
+  }
+
+  if (req.method === "GET" && path === "/admin/pnl") {
+    // Same wait as the overview: the equity scan is slower than the page, so
+    // the page gets the last finished profit and a scan runs in the background.
+    const cached = pnl.current();
+    if (!cached) {
+      warmPnl();
+      sendJson(res, 503, { error: "PnL is loading" });
       return;
     }
     sendJson(res, 200, cached);
@@ -314,6 +351,8 @@ server.listen(port, "0.0.0.0", () => {
       console.log("database ready");
       warmOverview();
       setInterval(warmOverview, OVERVIEW_REFRESH_MS);
+      warmPnl();
+      setInterval(warmPnl, PNL_REFRESH_MS);
       const run = () => runDue().catch((error) => console.error("rebalance", error.message));
       setTimeout(run, 5000);
       setInterval(run, 15 * 60 * 1000);

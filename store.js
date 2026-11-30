@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const { Pool } = require("pg");
+const { buildAdminPnl } = require("./pnl");
 
 let pool;
 
@@ -257,6 +258,48 @@ async function adminOverview() {
   };
 }
 
+/** Closed, open and total profit for every account the history still knows. */
+async function adminPnl(rate) {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN READ ONLY");
+    await client.query("SET LOCAL statement_timeout = '180s'");
+    const accounts = await client.query("SELECT id, book, halted, owner_email FROM accounts");
+    const firstEquity = await client.query(
+      `SELECT DISTINCT ON (account_id) account_id, equity, at
+       FROM activity
+       WHERE equity IS NOT NULL
+       ORDER BY account_id, at ASC`
+    );
+    const lastEquity = await client.query(
+      `SELECT DISTINCT ON (account_id) account_id, equity, at
+       FROM activity
+       WHERE equity IS NOT NULL
+       ORDER BY account_id, at DESC`
+    );
+    const orders = await client.query(
+      `SELECT account_id, at, book, symbol, side, quantity, price
+       FROM activity
+       WHERE kind = 'order' AND ok IS TRUE
+       ORDER BY at ASC, id ASC`
+    );
+    await client.query("COMMIT");
+    return buildAdminPnl({
+      accounts: accounts.rows,
+      firstEquity: firstEquity.rows,
+      lastEquity: lastEquity.rows,
+      orders: orders.rows,
+      rate,
+      now: new Date(),
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function activitySummary() {
   const result = await getPool().query(`
     SELECT COALESCE(book, 'untagged') AS book,
@@ -388,4 +431,5 @@ module.exports = {
   listActivity,
   activitySummary,
   adminOverview,
+  adminPnl,
 };
