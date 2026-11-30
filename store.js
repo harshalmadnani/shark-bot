@@ -91,6 +91,13 @@ async function migrate() {
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_at ON activity (account_id, at DESC)");
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_equity ON activity (account_id, at) WHERE equity IS NOT NULL");
   await getPool().query("CREATE INDEX IF NOT EXISTS activity_account_orders ON activity (account_id) INCLUDE (notional_usd) WHERE kind = 'order' AND ok IS TRUE");
+  // The baseline lookup has no matching index, so the overview scan was reading
+  // the whole activity table and missing the admin page's 25 second limit.
+  // Concurrently so account writes are not blocked. A failure here must not
+  // stop the bot from trading; the overview cache still serves the last totals.
+  await getPool().query("CREATE INDEX CONCURRENTLY IF NOT EXISTS activity_account_baseline ON activity (account_id, at DESC) WHERE kind = 'baseline_reset' AND equity IS NOT NULL").catch((error) => {
+    console.error("index", error.message);
+  });
 }
 
 function num(value) {
@@ -158,7 +165,12 @@ function numOrNull(value) {
 
 /** Connected accounts and their recorded book, without keys or secrets. */
 async function adminOverview() {
-  const result = await getPool().query(`
+  const client = await getPool().connect();
+  let result;
+  try {
+    await client.query("BEGIN");
+    await client.query("SET LOCAL statement_timeout = '180s'");
+    result = await client.query(`
     WITH first_equity AS (
       SELECT DISTINCT ON (account_id) account_id, equity AS start_equity
       FROM activity
@@ -200,6 +212,13 @@ async function adminOverview() {
     LEFT JOIN volume v ON v.account_id = a.id
     ORDER BY a.created_at ASC
   `);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
   const rows = result.rows.map((row) => {
     const volume = Number(row.volume) || 0;
     const startEquity = numOrNull(row.start_equity);

@@ -1,12 +1,26 @@
 const crypto = require("crypto");
 const http = require("http");
 const store = require("./store");
+const { createOverviewCache } = require("./overview");
 const { SharkClient, sharkError, disconnectOnFlattenError } = require("./shark");
 const { rebalanceAccount, flattenAccount, runDue, isRunning, equityOf } = require("./rebalance");
 const { loadPortfolio, quotes } = require("./portfolio");
 
 const port = Number(process.env.PORT) || 3000;
 const hits = new Map();
+const overview = createOverviewCache(() => store.adminOverview());
+const OVERVIEW_REFRESH_MS = 60 * 1000;
+
+function warmOverview() {
+  overview.refresh().then((result) => {
+    if (!result.ok) {
+      console.error("overview", result.error instanceof Error ? result.error.message : "failed");
+      return;
+    }
+    const accounts = result.body && typeof result.body.accounts === "number" ? result.body.accounts : 0;
+    console.log(`overview cached ${accounts} accounts in ${result.ms}ms`);
+  });
+}
 
 function authorized(req) {
   const expected = process.env.BOT_TOKEN || "";
@@ -123,7 +137,15 @@ async function handle(req, res) {
     // Stored totals only. A live wallet read per account was taking the request
     // past the admin page's 25 second limit, so the page showed Shark as down.
     // Recorded equity already includes unrealised PnL, so this does not change pnl.
-    sendJson(res, 200, await store.adminOverview());
+    // The stored scan itself now exceeds that limit too, so the page gets the
+    // last finished totals. The scan keeps running in the background.
+    const cached = overview.current();
+    if (!cached) {
+      warmOverview();
+      sendJson(res, 503, { error: "Overview is loading" });
+      return;
+    }
+    sendJson(res, 200, cached);
     return;
   }
 
@@ -290,6 +312,8 @@ server.listen(port, "0.0.0.0", () => {
   store.migrate()
     .then(() => {
       console.log("database ready");
+      warmOverview();
+      setInterval(warmOverview, OVERVIEW_REFRESH_MS);
       const run = () => runDue().catch((error) => console.error("rebalance", error.message));
       setTimeout(run, 5000);
       setInterval(run, 15 * 60 * 1000);
