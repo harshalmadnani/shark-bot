@@ -31,6 +31,9 @@ function fixedMarginOn(id, setting = process.env.FIXED_MARGIN_ACCOUNTS || "") {
   return names.includes("all") || names.some((name) => name.length >= 8 && String(id).toLowerCase().startsWith(name));
 }
 
+/** CLOSE_ALL_ACCOUNTS, written as FIXED_MARGIN_ACCOUNTS: who may be closed with one close-all request when not one close fits. Empty: nobody. */
+const closeAllOn = (id) => fixedMarginOn(id, process.env.CLOSE_ALL_ACCOUNTS || "");
+
 const number = (value) => (value === null || value === undefined || value === "" ? NaN : Number(value));
 
 /** Each open position by symbol: signed quantity, leverage, margin (INR), its id and its margin mode. Two rows of one symbol are one with no id. */
@@ -209,4 +212,4 @@ async function takeMargin(client, position, amount, rate) {
   if (error) throw new Error(`${position.symbol}: margin not reduced: ${error}`);
 }
 
-module.exports = { LEVERAGE, MARGIN_USE, fixedMarginOn, positionsBySymbol, leverageOf, fitBook, planLegs, sliceOf, sendCloses, fitOpens, freeOf, takeMargin };
+module.exports = { LEVERAGE, MARGIN_USE, fixedMarginOn, closeAllOn, positionsBySymbol, leverageOf, fitBook, planLegs, sliceOf, sendCloses, fitOpens, freeOf, takeMargin };

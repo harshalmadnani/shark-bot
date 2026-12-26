@@ -54,6 +54,14 @@ class SharkClient {
   }
 
   post(path, params = {}, signed = true) {
+    return this.send("POST", path, params, signed);
+  }
+
+  delete(path, params = {}) {
+    return this.send("DELETE", path, params, true);
+  }
+
+  send(method, path, params, signed) {
     const body = JSON.stringify(signed ? { ...params, timestamp: Date.now().toString() } : params);
     const headers = {
       Accept: "application/json",
@@ -64,7 +72,7 @@ class SharkClient {
       headers["api-key"] = this.apiKey;
       headers.signature = this.sign(body);
     }
-    return requestJson("POST", path, headers, body);
+    return requestJson(method, path, headers, body);
   }
 }
 

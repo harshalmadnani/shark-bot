@@ -302,9 +302,13 @@ function marginIo(client, row, equity, allowed, rate) {
       await sleep(150);
     }
   };
-  return {
+  const io = {
+    closed: 0,
     send,
-    place: (leg, quantity) => send(leg, quantity, true, "reduce-only"),
+    place: async (leg, quantity) => {
+      await send(leg, quantity, true, "reduce-only");
+      io.closed += 1;
+    },
     free: async () => {
       // Shark allows 60 of these requests a minute, and the last fill has to show in the wallet first.
       await sleep(600);
@@ -323,10 +327,48 @@ function marginIo(client, row, equity, allowed, rate) {
       }
     },
   };
+  return io;
+}
+
+/** The day each account last asked Shark to close everything: once a day, whatever the answer. */
+const closeAllAsked = new Map();
+
+/**
+ * Closes every position of the account with Shark's one close-all request, for an account so short of free margin
+ * that not one close fits. Shark's request takes no list, so it is only sent when every open position is the bot's own
+ * and on INR margin. Returns true once Shark shows no position and the margin is free again; throws when it does not.
+ */
+async function closeEverything({ client, row, own, prices, equity, io }) {
+  if (closeAllAsked.get(row.id) === utcDay()) return false;
+  const rows = await positionRows(client);
+  const open = [...margin.positionsBySymbol(rows).values()].filter((position) => position.qty !== 0);
+  const foreign = open.filter((position) => !own.has(position.symbol)).map((position) => position.symbol);
+  if (foreign.length || rows.some((position) => position.marginAsset && position.marginAsset !== "INR")) {
+    await track(row, { kind: "close_all", equity, ok: false, detail: `not asked: the account holds positions the bot did not open (${foreign.join(", ") || "not on INR margin"})` });
+    return false;
+  }
+  if (!open.length) return false;
+  closeAllAsked.set(row.id, utcDay());
+  const refused = sharkError(await client.delete("/v1/positions/close-all-positions"));
+  await track(row, { kind: "close_all", equity, ok: !refused, detail: refused || `asked Shark to close all ${open.length} positions` });
+  if (refused) throw new Error(`close all: ${refused}`);
+  for (let tries = 0; tries < 15; tries += 1) {
+    await sleep(1000);
+    const left = new Set((await openPositions(client)).keys());
+    if (left.size === 0 && (await io.free()) >= equity * 0.5) {
+      for (const { symbol, qty } of open) {
+        const price = prices.get(symbol) || null;
+        await track(row, { kind: "order", symbol, side: qty > 0 ? "SELL" : "BUY", quantity: Math.abs(qty), price, notionalUsd: price ? Math.abs(qty) * price : null, equity, ok: true, detail: "reduce-only, close all" });
+      }
+      return true;
+    }
+  }
+  throw new Error("close all: Shark accepted it but still shows positions or locked margin");
 }
 
 /** The day's orders for an account on fixed leverage (margin.js). Returns the errors, as the other path collects them. */
-async function tradeFixedMargin({ client, row, info, own, targets: book, equity, mode: bookMode }) {
+async function tradeFixedMargin(run) {
+  const { client, row, info, own, targets: book, equity, mode: bookMode } = run;
   const errors = [];
   const held = new Map([...margin.positionsBySymbol(await positionRows(client))].filter(([symbol, position]) => position.qty !== 0 && (own.has(symbol) || book.has(symbol))));
   const mode = await marginModeOf(client, book, held, info.contracts);
@@ -341,6 +383,14 @@ async function tradeFixedMargin({ client, row, info, own, targets: book, equity,
   }
   const io = marginIo(client, row, equity, allowed, info.rate);
   const failed = await margin.sendCloses(closes, info.rate, io);
+  if (failed.size && io.closed === 0 && bookMode !== "reduce_only" && margin.closeAllOn(row.id)) {
+    try {
+      if (await closeEverything({ client, row, own, prices, equity, io })) return await tradeFixedMargin(run);
+    } catch (error) {
+      // What is left open now is not known here: nothing is opened, and the next run reads it afresh.
+      return { errors: [...errors, ...failed.values(), error.message], mode: mode === "CROSS" ? "CROSS" : "LEVERAGE_ONLY" };
+    }
+  }
   errors.push(...failed.values());
 
   // A coin whose old position is still (partly) open is not opened again on top of it.

@@ -11,10 +11,11 @@ const FEE = 0.0006;
  * @param {Record<string, {price:number, minNotional?:number, maxLeverage?:number, precision?:number, suspended?:boolean}>} s.coins
  * @param {Array<{symbol:string, qty:number, leverage:number, entry?:number}>} s.positions  qty signed
  * @param {boolean} s.cross        cross margin enabled
+ * @param {string} s.closeAll      what close-all does: "ok", "refuse", or "stuck" (accepted, nothing closes)
  * @param {number} s.reduceRatio   the share of a position's margin that reduce-margin gives back; 0 refuses
  */
-function fakeShark({ free, coins, positions = [], cross = false, rate = 100, reduceRatio = 0.2 }) {
-  const state = { free, orders: [], refused: [], taken: [], leverage: {}, positions: new Map(), calls: 0 };
+function fakeShark({ free, coins, positions = [], cross = false, rate = 100, reduceRatio = 0.2, closeAll = "ok" }) {
+  const state = { free, orders: [], refused: [], taken: [], leverage: {}, positions: new Map(), calls: 0, closeAlls: 0 };
   positions.forEach((p, i) => {
     const entry = p.entry ?? coins[p.symbol].price;
     state.positions.set(p.symbol, { id: `pos-${i}`, qty: p.qty, leverage: p.leverage, entry, margin: (Math.abs(p.qty) * entry * rate) / p.leverage, taken: 0 });
@@ -93,6 +94,15 @@ function fakeShark({ free, coins, positions = [], cross = false, rate = 100, red
       state.free += inr;
       state.taken.push(inr);
       return [200, {}];
+    }
+    if (method === "DELETE" && path === "/v1/positions/close-all-positions") {
+      state.closeAlls += 1;
+      if (!params.timestamp) return [400, { message: "timestamp is required" }];
+      if (closeAll === "refuse") return [400, { message: "Insufficient margin" }];
+      if (closeAll === "stuck") return [200, { success: true }];
+      for (const [symbol, p] of state.positions) state.free += p.margin + pnl(symbol, p) - Math.abs(p.qty) * coins[symbol].price * rate * FEE;
+      state.positions.clear();
+      return [200, { success: true }];
     }
     if (path === "/v1/order/place-order") return order(params);
     return [404, { message: `not mocked ${method} ${path}` }];

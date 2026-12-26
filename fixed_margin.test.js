@@ -8,7 +8,7 @@ const { fixedMarginOn, sliceOf, fitBook } = require("./margin");
 const store = require("./store");
 const rb = require("./rebalance");
 
-const ID = "e7346802-1111-2222-3333-444455556666";
+let ID = "e7346802-1111-2222-3333-444455556666";
 const COINS = {
   BTCUSDT: { price: 48_000, minNotional: 115 }, ETHUSDT: { price: 1_600, minNotional: 23 }, SOLUSDT: { price: 60 },
   ENAUSDT: { price: 0.13, precision: 0, minQty: 1 }, LITUSDT: { price: 2.4, precision: 1 }, ONDOUSDT: { price: 0.16, precision: 1 }, ZROUSDT: { price: 0.63, precision: 1 }, WIFUSDT: { price: 1 },
@@ -17,8 +17,10 @@ const BOOK = { ENA: 0.6, LIT: 0.6, ONDO: -0.6, ZRO: -0.6 };
 /** As a stuck account on 2026-12-24: shorts of the November book in profit, next to nothing free. */
 const NOVEMBER = [{ symbol: "ETHUSDT", qty: -0.5, leverage: 8, entry: 1_800 }, { symbol: "SOLUSDT", qty: -10, leverage: 7, entry: 78 }, { symbol: "BTCUSDT", qty: -0.006, leverage: 8, entry: 64_500 }];
 
-function account({ on = true, traded = ["BTCUSDT", "ETHUSDT", "SOLUSDT"] } = {}) {
-  process.env.FIXED_MARGIN_ACCOUNTS = on ? "e7346802" : "";
+function account({ on = true, traded = ["BTCUSDT", "ETHUSDT", "SOLUSDT"], id = "e7346802" } = {}) {
+  ID = `${id}-1111-2222-3333-444455556666`;
+  process.env.FIXED_MARGIN_ACCOUNTS = on ? id : "";
+  process.env.CLOSE_ALL_ACCOUNTS = "";
   const row = { id: ID, book: "moon", api_key: "K", peak_equity: null, last_rebalance_day: null, halted: false };
   const activity = [];
   Object.assign(store, { getAccount: async () => row, secretOf: async () => "S", tradedSymbols: async () => traded, recordActivity: async (e) => { activity.push(e); }, markRun: async (id, m) => { row.marks = m; } });
@@ -146,4 +148,40 @@ test("a slice never leaves less than one minimum order behind", () => {
   assert.equal(sliceOf(leg, 1_100, 100), 0, "9.3 would leave 0.7, and half would leave less than 5.25");
   assert.equal(sliceOf({ ...leg, delta: -20 }, 2_200, 100), 14.7, "18.7 would leave 1.3");
   assert.equal(sliceOf({ ...leg, delta: -4 }, 1_200, 100), 0, "under one minimum order");
+});
+
+test("close-all: a named account with nothing free is closed in one request and opened on the book", async () => {
+  const shark = fakeShark({ free: 0, coins: COINS, positions: NOVEMBER, reduceRatio: 0 });
+  const { row, activity } = account({ id: "aaaaaaa1" });
+  process.env.CLOSE_ALL_ACCOUNTS = "aaaaaaa1";
+  assert.deepEqual((await run()).errors, []);
+  assert.equal(shark.closeAlls, 1);
+  assert.deepEqual([...shark.positions.keys()].sort(), ["ENAUSDT", "LITUSDT", "ONDOUSDT", "ZROUSDT"]);
+  near(shark, BOOK);
+  assert.equal(row.marks.lastRebalanceDay, rb.utcDay());
+  assert.equal(activity.filter((e) => e.kind === "order" && /close all/.test(e.detail)).length, 3);
+});
+
+test("close-all is not sent for an account not named, one holding a coin the bot never traded, or one that can close in slices", async () => {
+  for (const [id, named, positions, free] of [["aaaaaaa2", "", NOVEMBER, 0], ["aaaaaaa3", "aaaaaaa3", [...NOVEMBER, { symbol: "WIFUSDT", qty: 20, leverage: 5 }], 0], ["aaaaaaa4", "aaaaaaa4", NOVEMBER, 300]]) {
+    const shark = fakeShark({ free, coins: COINS, positions, reduceRatio: 0 });
+    account({ id });
+    process.env.CLOSE_ALL_ACCOUNTS = named;
+    await run();
+    assert.equal(shark.closeAlls, 0, id);
+    if (!free) assert.equal(shark.positions.size, positions.length, id);
+  }
+});
+
+test("close-all refused, or accepted with nothing closed: no new position, the day stays open, asked once a day", async () => {
+  for (const [id, closeAll, why] of [["aaaaaaa5", "refuse", /close all: Insufficient margin/], ["aaaaaaa6", "stuck", /still shows positions/]]) {
+    const shark = fakeShark({ free: 0, coins: COINS, positions: NOVEMBER, reduceRatio: 0, closeAll });
+    const { row } = account({ id });
+    process.env.CLOSE_ALL_ACCOUNTS = id;
+    const result = await run();
+    assert.ok(result.errors.some((e) => why.test(e)), result.errors.join("; "));
+    await run();
+    assert.deepEqual([shark.closeAlls, shark.orders.length, shark.positions.size], [1, 0, 3]);
+    assert.notEqual(row.marks.lastRebalanceDay, rb.utcDay());
+  }
 });
