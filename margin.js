@@ -200,8 +200,12 @@ function freeOf(wallet) {
 }
 
 /** Takes `amount` INR of margin back from a position. The wallet is read again after, so only what Shark really freed is used. */
-async function takeMargin(client, position, amount) {
-  const error = sharkError(await client.post("/v1/order/reduce-margin", { positionId: position.id, amount }));
+async function takeMargin(client, position, amount, rate) {
+  // Sent in USDT: rupees were refused as "Margin reduction is invalid" (2026-12-26), and the margin history in
+  // Shark's docs pairs an amount of 0.1 with 8.7 INR. The unit itself is not documented.
+  const usdt = Math.floor((amount / rate) * 100) / 100;
+  if (!(usdt > 0)) throw new Error(`${position.symbol}: margin not reduced: too little to take back`);
+  const error = sharkError(await client.post("/v1/order/reduce-margin", { positionId: position.id, amount: usdt }));
   if (error) throw new Error(`${position.symbol}: margin not reduced: ${error}`);
 }
 

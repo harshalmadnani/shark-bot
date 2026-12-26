@@ -86,11 +86,12 @@ function fakeShark({ free, coins, positions = [], cross = false, rate = 100, red
     }
     if (path === "/v1/order/reduce-margin") {
       const p = [...state.positions.values()].find((x) => x.id === params.positionId);
-      if (!p || params.amount > p.margin * reduceRatio - p.taken) return [500, { message: "Failed to reduce margin" }];
-      p.margin -= params.amount;
-      p.taken += params.amount;
-      state.free += params.amount;
-      state.taken.push(params.amount);
+      const inr = params.amount * rate; // the amount is in USDT
+      if (!p || inr > p.margin * reduceRatio - p.taken) return [500, { message: "Margin reduction is invalid" }];
+      p.margin -= inr;
+      p.taken += inr;
+      state.free += inr;
+      state.taken.push(inr);
       return [200, {}];
     }
     if (path === "/v1/order/place-order") return order(params);

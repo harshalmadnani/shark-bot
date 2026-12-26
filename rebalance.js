@@ -289,7 +289,7 @@ async function marginModeOf(client, targets, positions, contracts) {
 }
 
 /** What margin.js trades through on one account: the wallet's free margin, orders and margin taken back, each recorded. */
-function marginIo(client, row, equity, allowed) {
+function marginIo(client, row, equity, allowed, rate) {
   const send = async (leg, quantity, reduceOnly, detail) => {
     const fields = { kind: "order", symbol: leg.symbol, side: quantity > 0 ? "BUY" : "SELL", quantity: Math.abs(quantity), price: leg.price, notionalUsd: Math.abs(quantity) * leg.price, equity };
     try {
@@ -315,7 +315,7 @@ function marginIo(client, row, equity, allowed) {
     },
     takeMargin: async (position, amount) => {
       try {
-        await margin.takeMargin(client, position, amount);
+        await margin.takeMargin(client, position, amount, rate);
         await track(row, { kind: "margin", symbol: position.symbol, equity, ok: true, detail: `took back ${amount} INR of margin` });
       } catch (error) {
         await track(row, { kind: "margin", symbol: position.symbol, equity, ok: false, detail: error.message });
@@ -339,7 +339,7 @@ async function tradeFixedMargin({ client, row, info, own, targets: book, equity,
     if (error) errors.push(`${symbol}: ${reason}, not traded`);
     await track(row, { kind: "skip", symbol, equity, ok: false, detail: reason });
   }
-  const io = marginIo(client, row, equity, allowed);
+  const io = marginIo(client, row, equity, allowed, info.rate);
   const failed = await margin.sendCloses(closes, info.rate, io);
   errors.push(...failed.values());
 
@@ -380,7 +380,7 @@ async function flattenInSlices(client, info, row, own) {
     if (price > 0) legs.push({ symbol: position.symbol, delta: -position.qty, price, contract: info.contracts.get(position.symbol), position });
     else failures.push(`${position.symbol}: no price`);
   }
-  const failed = await margin.sendCloses(legs, info.rate, marginIo(client, row, null, new Set(held.map((position) => position.symbol))));
+  const failed = await margin.sendCloses(legs, info.rate, marginIo(client, row, null, new Set(held.map((position) => position.symbol)), info.rate));
   failures.push(...failed.values());
   if (failures.length) throw new Error(`Some positions did not close: ${failures.join("; ")}`);
   return [];
