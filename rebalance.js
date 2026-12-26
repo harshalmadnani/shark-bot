@@ -385,7 +385,7 @@ async function tradeFixedMargin(run) {
   const failed = await margin.sendCloses(closes, info.rate, io);
   if (failed.size && io.closed === 0 && bookMode !== "reduce_only" && margin.closeAllOn(row.id)) {
     try {
-      if (await closeEverything({ client, row, own, prices, equity, io })) return await tradeFixedMargin(run);
+      if (await closeEverything({ client, row, own, prices, equity, io })) return await tradeFixedMargin({ ...run, closedAll: true });
     } catch (error) {
       // What is left open now is not known here: nothing is opened, and the next run reads it afresh.
       return { errors: [...errors, ...failed.values(), error.message], mode: mode === "CROSS" ? "CROSS" : "LEVERAGE_ONLY" };
@@ -395,11 +395,19 @@ async function tradeFixedMargin(run) {
 
   // A coin whose old position is still (partly) open is not opened again on top of it.
   const ready = opens.filter((leg) => !failed.has(leg.symbol));
-  const fit = margin.fitOpens(ready, ready.length ? await io.free() : 0, info.rate);
+  let free = ready.length ? await io.free() : 0;
+  // Just after a close-all Shark still answers now and then with the wallet from before it (2026-12-26: free 4,047 INR,
+  // then next to nothing two seconds later). Everything is closed, so read again until the money shows as free.
+  for (let tries = 0; run.closedAll && ready.length && free < equity * 0.5 && tries < 20; tries += 1) {
+    await sleep(1000);
+    free = await io.free();
+  }
+  const fit = margin.fitOpens(ready, free, info.rate);
   if (scale < 1 || fit.scale < 1) {
     await track(row, { kind: "margin", equity, ok: true, detail: `${mode.toLowerCase()} margin: book at ${(scale * 100).toFixed(0)}%, increases at ${(fit.scale * 100).toFixed(0)}% of plan` });
   }
   const state = { mode: mode === "CROSS" ? "CROSS" : "LEVERAGE_ONLY" };
+  let opened = 0;
   for (const leg of fit.opens) {
     const quantity = Math.abs(leg.delta);
     if (quantity < leg.contract.minQty || quantity * leg.price < leg.contract.minNotional || !(quantity > 0)) {
@@ -413,10 +421,13 @@ async function tradeFixedMargin(run) {
         if (problem) throw new Error(`${leg.symbol} leverage: ${problem}`);
       }
       await io.send(leg, leg.delta, false, null);
+      opened += 1;
     } catch (error) {
       errors.push(error.message);
     }
   }
+  // Holding nothing for want of free margin is not a finished day: the next pass tries again.
+  if (!opened && held.size === 0 && ready.length && fit.scale < 1) errors.push("nothing opened: Shark shows too little free margin");
   return { errors, mode: state.mode };
 }
 
@@ -706,6 +717,18 @@ async function flattenAccount(id) {
  * fetched once per pass. Missing, unusable or not for today: only the drawdown stop runs, nothing
  * else is traded and nothing is marked, so the next pass (15 minutes) tries again.
  */
+/**
+ * RERUN_ACCOUNTS, "2026-12-25:e4f07f0d": accounts that trade that decision day's book once more although it is marked
+ * done. Once per start of the bot, and nothing for any other day.
+ */
+const rerun = new Set();
+function rerunDue(id, day) {
+  const [date, names = ""] = String(process.env.RERUN_ACCOUNTS || "").split(":");
+  if (date.trim() !== day || !margin.fixedMarginOn(id, names) || rerun.has(`${id} ${day}`)) return false;
+  rerun.add(`${id} ${day}`);
+  return true;
+}
+
 async function runDue() {
   const today = utcDay();
   const accounts = await store.listTradable();
@@ -719,7 +742,7 @@ async function runDue() {
     for (const account of check) await rebalanceAccount(account.id, { skip });
     return;
   }
-  const due = accounts.filter((account) => account.last_book_date !== book.decisionDate);
+  const due = accounts.filter((account) => account.last_book_date !== book.decisionDate || rerunDue(account.id, book.decisionDate));
   console.log(`rebalance due ${due.length} book=${book.decisionDate}`);
   for (const account of due) await rebalanceAccount(account.id, { book });
 }

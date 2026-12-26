@@ -185,3 +185,31 @@ test("close-all refused, or accepted with nothing closed: no new position, the d
     assert.notEqual(row.marks.lastRebalanceDay, rb.utcDay());
   }
 });
+
+test("close-all: an old wallet read just after it does not leave the account in cash; one that never clears keeps the day open", async () => {
+  for (const [id, stale, done] of [["aaaaaaa7", 5, true], ["aaaaaaa8", 500, false]]) {
+    const shark = fakeShark({ free: 0, coins: COINS, positions: NOVEMBER, reduceRatio: 0, stale });
+    const { row } = account({ id });
+    process.env.CLOSE_ALL_ACCOUNTS = id;
+    const result = await run();
+    assert.equal(row.marks.lastRebalanceDay === rb.utcDay(), done, id);
+    if (done) near(shark, BOOK);
+    else assert.ok(result.errors.some((e) => /nothing opened/.test(e)), result.errors.join("; "));
+  }
+});
+
+test("RERUN_ACCOUNTS trades one account's finished day once more, for that day only", async () => {
+  const engine = require("./engine");
+  engine.bookForDay = async () => ({ book: { version: "brake-market", decisionDate: "2026-12-25", tradeDate: rb.utcDay(), mode: "trade", weights: BOOK } });
+  const { log } = console;
+  for (const [setting, opens] of [["", 0], ["2026-12-24:bbbbbbb1", 0], ["2026-12-25:bbbbbbb2", 0], ["2026-12-25:bbbbbbb1", 4]]) {
+    const shark = fakeShark({ free: 100_000, coins: COINS });
+    account({ id: "bbbbbbb1" });
+    store.listTradable = async () => [{ id: ID, last_book_date: "2026-12-25", last_rebalance_day: rb.utcDay() }];
+    process.env.RERUN_ACCOUNTS = setting;
+    console.log = () => {};
+    try { await rb.runDue(); await rb.runDue(); } finally { console.log = log; }
+    assert.equal(shark.orders.length, opens, setting);
+  }
+  process.env.RERUN_ACCOUNTS = "";
+});

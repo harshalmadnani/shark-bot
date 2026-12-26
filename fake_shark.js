@@ -12,9 +12,10 @@ const FEE = 0.0006;
  * @param {Array<{symbol:string, qty:number, leverage:number, entry?:number}>} s.positions  qty signed
  * @param {boolean} s.cross        cross margin enabled
  * @param {string} s.closeAll      what close-all does: "ok", "refuse", or "stuck" (accepted, nothing closes)
+ * @param {number} s.stale         after a close-all: one true wallet, then this many from before it
  * @param {number} s.reduceRatio   the share of a position's margin that reduce-margin gives back; 0 refuses
  */
-function fakeShark({ free, coins, positions = [], cross = false, rate = 100, reduceRatio = 0.2, closeAll = "ok" }) {
+function fakeShark({ free, coins, positions = [], cross = false, rate = 100, reduceRatio = 0.2, closeAll = "ok", stale = 0 }) {
   const state = { free, orders: [], refused: [], taken: [], leverage: {}, positions: new Map(), calls: 0, closeAlls: 0 };
   positions.forEach((p, i) => {
     const entry = p.entry ?? coins[p.symbol].price;
@@ -60,6 +61,7 @@ function fakeShark({ free, coins, positions = [], cross = false, rate = 100, red
   function reply(method, path, params) {
     state.calls += 1;
     if (path === "/v1/wallet/futures-wallet/details") {
+      if (state.before && state.reads++ > 0 && state.reads <= stale + 1) return [200, state.before];
       const unrealised = [...state.positions].reduce((sum, [symbol, p]) => sum + pnl(symbol, p), 0);
       return [200, { walletBalance: String(state.free + state.locked()), marginBalance: String(state.free), unrealisedPnlCross: "0", unrealisedPnlIsolated: String(unrealised) }];
     }
@@ -102,6 +104,7 @@ function fakeShark({ free, coins, positions = [], cross = false, rate = 100, red
       if (closeAll === "stuck") return [200, { success: true }];
       for (const [symbol, p] of state.positions) state.free += p.margin + pnl(symbol, p) - Math.abs(p.qty) * coins[symbol].price * rate * FEE;
       state.positions.clear();
+      if (stale) Object.assign(state, { before: { walletBalance: "1000", marginBalance: "0", unrealisedPnlCross: "0", unrealisedPnlIsolated: "0" }, reads: 0 });
       return [200, { success: true }];
     }
     if (path === "/v1/order/place-order") return order(params);
