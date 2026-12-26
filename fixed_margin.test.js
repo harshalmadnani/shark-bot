@@ -1,0 +1,149 @@
+// Accounts on fixed leverage (margin.js) against a Shark that enforces margin (fake_shark.js). No network, no database.
+const realTimeout = global.setTimeout;
+global.setTimeout = (fn, ms, ...args) => realTimeout(fn, 0, ...args);
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { fakeShark } = require("./fake_shark");
+const { fixedMarginOn, sliceOf, fitBook } = require("./margin");
+const store = require("./store");
+const rb = require("./rebalance");
+
+const ID = "e7346802-1111-2222-3333-444455556666";
+const COINS = {
+  BTCUSDT: { price: 48_000, minNotional: 115 }, ETHUSDT: { price: 1_600, minNotional: 23 }, SOLUSDT: { price: 60 },
+  ENAUSDT: { price: 0.13, precision: 0, minQty: 1 }, LITUSDT: { price: 2.4, precision: 1 }, ONDOUSDT: { price: 0.16, precision: 1 }, ZROUSDT: { price: 0.63, precision: 1 }, WIFUSDT: { price: 1 },
+};
+const BOOK = { ENA: 0.6, LIT: 0.6, ONDO: -0.6, ZRO: -0.6 };
+/** As a stuck account on 2026-12-24: shorts of the November book in profit, next to nothing free. */
+const NOVEMBER = [{ symbol: "ETHUSDT", qty: -0.5, leverage: 8, entry: 1_800 }, { symbol: "SOLUSDT", qty: -10, leverage: 7, entry: 78 }, { symbol: "BTCUSDT", qty: -0.006, leverage: 8, entry: 64_500 }];
+
+function account({ on = true, traded = ["BTCUSDT", "ETHUSDT", "SOLUSDT"] } = {}) {
+  process.env.FIXED_MARGIN_ACCOUNTS = on ? "e7346802" : "";
+  const row = { id: ID, book: "moon", api_key: "K", peak_equity: null, last_rebalance_day: null, halted: false };
+  const activity = [];
+  Object.assign(store, { getAccount: async () => row, secretOf: async () => "S", tradedSymbols: async () => traded, recordActivity: async (e) => { activity.push(e); }, markRun: async (id, m) => { row.marks = m; } });
+  return { row, activity };
+}
+async function run(weights = BOOK, mode = "trade") {
+  const { log, error } = console;
+  console.log = console.error = () => {};
+  try { return await rb.rebalanceAccount(ID, { book: { version: "brake-market", decisionDate: "d", tradeDate: rb.utcDay(), mode, weights } }); } finally { Object.assign(console, { log, error }); }
+}
+const near = (shark, wanted, scale = 1) => {
+  const got = shark.weights();
+  for (const [coin, weight] of Object.entries(wanted)) assert.ok(Math.abs((got[`${coin}USDT`] || 0) - weight * scale) < 0.03, `${coin} at ${got[`${coin}USDT`]}, wanted ${weight * scale}`);
+};
+
+test("off unless the account is named: the old path, its orders refused, nothing taken from its margin", async () => {
+  const shark = fakeShark({ free: 300, coins: COINS, positions: NOVEMBER });
+  account({ on: false });
+  const result = await run();
+  assert.ok(result.errors.length > 0 && result.errors.every((e) => /Insufficient margin/.test(e)));
+  assert.deepEqual([shark.orders.length, shark.taken.length], [0, 0]);
+  assert.deepEqual([fixedMarginOn(ID, ""), fixedMarginOn(ID, "all"), fixedMarginOn(ID, " 11111111, e7346802 "), fixedMarginOn(ID, "e73")], [false, true, true, false]);
+});
+
+test("a stuck account closes in slices, each freeing margin for the next, and ends on the book", async () => {
+  const shark = fakeShark({ free: 300, coins: COINS, positions: NOVEMBER });
+  const { row } = account();
+  const result = await run();
+  assert.deepEqual([result.errors, shark.refused], [[], []]);
+  assert.ok(shark.orders.filter((o) => o.reduceOnly).length > 3, "more closing orders than positions");
+  const firstOpen = shark.orders.findIndex((o) => !o.reduceOnly);
+  assert.ok(shark.orders.slice(firstOpen).every((o) => !o.reduceOnly), "every close goes before any increase");
+  for (const gone of ["BTCUSDT", "ETHUSDT", "SOLUSDT"]) assert.equal(shark.positions.has(gone), false, gone);
+  near(shark, BOOK);
+  assert.equal(row.marks.lastRebalanceDay, rb.utcDay());
+});
+
+test("with nothing free it takes margin back from a position it is closing, and only as much as Shark allows", async () => {
+  const shark = fakeShark({ free: 0, coins: COINS, positions: NOVEMBER });
+  account();
+  assert.deepEqual((await run()).errors, []);
+  assert.equal(shark.taken.length, 1);
+  near(shark, BOOK);
+});
+
+test("Shark gives no margin back: no order is sent, the coins are named and the day stays open", async () => {
+  const shark = fakeShark({ free: 0, coins: COINS, positions: NOVEMBER, reduceRatio: 0 });
+  const { row } = account();
+  const result = await run();
+  assert.equal(shark.orders.length, 0);
+  assert.ok(result.errors.some((e) => /ETHUSDT: not closed, too little free margin/.test(e)));
+  assert.notEqual(row.marks.lastRebalanceDay, rb.utcDay());
+});
+
+test("isolated accounts open at 5x and cross accounts at 9x, whatever the day's book", async () => {
+  for (const [cross, leverage] of [[false, 5], [true, 9]]) {
+    const shark = fakeShark({ free: 100_000, coins: COINS, cross });
+    account();
+    await run({ ENA: 0.1, ONDO: -0.1 });
+    assert.deepEqual([...new Set(shark.orders.map((o) => o.leverage))], [leverage]);
+  }
+});
+
+test("a book too large for the leverage is scaled down evenly", async () => {
+  const big = { ENA: 1.3, LIT: 1.3, ONDO: -1.3, ZRO: -1.3 }; // 5.2x: at 5x its margin would be 104% of equity
+  const shark = fakeShark({ free: 100_000, coins: COINS });
+  account();
+  assert.deepEqual((await run(big)).errors, []);
+  near(shark, big, 4 / 5.2);
+  const { scale } = fitBook(new Map([["ENAUSDT", 5.2]]), new Map([["ENAUSDT", { maxLeverage: 10 }]]), "CROSS");
+  assert.equal(scale, 1, "on cross margin the same book fits whole");
+});
+
+test("a position under the leverage is closed and opened again once; the next day changes nothing", async () => {
+  const shark = fakeShark({ free: 40_000, coins: COINS, positions: [{ symbol: "ENAUSDT", qty: 460_000, leverage: 1 }] });
+  account({ traded: ["ENAUSDT"] });
+  assert.deepEqual((await run()).errors, []);
+  assert.equal(shark.positions.get("ENAUSDT").leverage, 5);
+  near(shark, BOOK);
+  const sent = shark.orders.length;
+  assert.deepEqual((await run()).errors, []);
+  assert.equal(shark.orders.length, sent);
+});
+
+test("a suspended coin stays as it is, is reported, is not opened on top of, and the rest trades", async () => {
+  const shark = fakeShark({ free: 50_000, coins: { ...COINS, ENAUSDT: { ...COINS.ENAUSDT, suspended: true } }, positions: [{ symbol: "ENAUSDT", qty: 10_000, leverage: 2 }] });
+  account({ traded: ["ENAUSDT"] });
+  const result = await run();
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0], /suspended/);
+  assert.equal(shark.positions.get("ENAUSDT").qty, 10_000);
+  assert.deepEqual([...shark.positions.keys()].sort(), ["ENAUSDT", "LITUSDT", "ONDOUSDT", "ZROUSDT"]);
+});
+
+test("the user's own coin is never touched, for an order or for its margin", async () => {
+  const shark = fakeShark({ free: 0, coins: COINS, positions: [...NOVEMBER, { symbol: "WIFUSDT", qty: 500, leverage: 1 }] });
+  account();
+  await run();
+  assert.equal(shark.positions.get("WIFUSDT").qty, 500);
+  assert.equal(shark.positions.get("WIFUSDT").taken, 0);
+  assert.ok(!shark.orders.some((o) => o.symbol === "WIFUSDT"));
+});
+
+test("a reduce-only book opens nothing and re-levers nothing; a flatten book closes everything", async () => {
+  const start = [{ symbol: "ENAUSDT", qty: 10_000, leverage: 1 }, { symbol: "ETHUSDT", qty: -0.5, leverage: 8 }];
+  let shark = fakeShark({ free: 20_000, coins: COINS, positions: start });
+  account({ traded: ["ENAUSDT", "ETHUSDT"] });
+  await run(BOOK, "reduce_only");
+  assert.deepEqual([[...shark.positions.keys()], shark.orders.every((o) => o.reduceOnly)], [["ENAUSDT"], true]);
+  shark = fakeShark({ free: 300, coins: COINS, positions: start });
+  await run({}, "flatten");
+  assert.equal(shark.positions.size, 0);
+});
+
+test("disconnecting a stuck account closes it the same way", async () => {
+  const shark = fakeShark({ free: 300, coins: COINS, positions: NOVEMBER });
+  account();
+  assert.deepEqual(await rb.flattenAccount(ID), { flattened: true });
+  assert.equal(shark.positions.size, 0);
+});
+
+test("a slice never leaves less than one minimum order behind", () => {
+  const leg = { delta: -10, price: 1, contract: { minQty: 0.1, minNotional: 5, quantityPrecision: 1 }, position: { leverage: 1 } };
+  assert.equal(sliceOf(leg, 1_200, 100), 10, "all of it when it fits");
+  assert.equal(sliceOf(leg, 1_100, 100), 0, "9.3 would leave 0.7, and half would leave less than 5.25");
+  assert.equal(sliceOf({ ...leg, delta: -20 }, 2_200, 100), 14.7, "18.7 would leave 1.3");
+  assert.equal(sliceOf({ ...leg, delta: -4 }, 1_200, 100), 0, "under one minimum order");
+});

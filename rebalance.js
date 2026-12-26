@@ -2,6 +2,7 @@ const { UNIVERSE, RULES, grossOf, leverageForGross, shouldHalt, roundQty } = req
 const { SharkClient, sharkError, requestJson } = require("./shark");
 const engine = require("./engine");
 const store = require("./store");
+const margin = require("./margin");
 
 const running = new Set();
 
@@ -55,6 +56,7 @@ async function exchangeInfo() {
       maxLeverage: Number(contract.maxLeverage) || 1,
       minQty: Number((filters.MARKET_QTY_SIZE || {}).minQty) || 0,
       minNotional: Number((filters.MIN_NOTIONAL || {}).notional) || 0,
+      reduceMarginPercent: Number(contract.reduceMarginAllowedRatioPercent) || 0,
     });
   }
   const rate = Number(response.body.conversionRates && response.body.conversionRates.INR_MARGIN_USDT) || 102;
@@ -151,7 +153,7 @@ function signedQty(position) {
   return Number(position.quantity ?? position.positionAmount ?? 0);
 }
 
-async function openPositions(client) {
+async function positionRows(client) {
   const response = await client.get("/v1/positions/OPEN", { sortOrder: "desc", pageSize: "100" });
   if (response.status >= 400) {
     const error = new Error(sharkError(response) || "Could not load positions");
@@ -159,7 +161,11 @@ async function openPositions(client) {
     throw error;
   }
   if (!Array.isArray(response.body)) throw new Error("Unexpected positions response");
-  const rows = response.body;
+  return response.body;
+}
+
+async function openPositions(client) {
+  const rows = await positionRows(client);
   const qty = new Map();
   for (const position of rows) {
     const symbol = position.contractPair || position.symbol;
@@ -240,6 +246,7 @@ async function place(client, symbol, delta, precision, reduceOnly, allowed) {
  * to the user and are left alone. Every coin is attempted; failures are collected and thrown together.
  */
 async function flatten(client, info, row, own) {
+  if (margin.fixedMarginOn(row.id)) return flattenInSlices(client, info, row, own);
   const positions = await openPositions(client);
   const orders = [];
   const failures = [];
@@ -262,6 +269,121 @@ async function flatten(client, info, row, own) {
   }
   if (failures.length) throw new Error(`Some positions did not close: ${failures.join("; ")}`);
   return orders.filter(Boolean);
+}
+
+/**
+ * Whether the account trades on cross margin. Asked of Shark by setting up a book coin that has no position (as the
+ * order for it needs anyway); with every book coin held, the held positions say.
+ */
+async function marginModeOf(client, targets, positions, contracts) {
+  const symbol = [...targets.keys()].find((name) => targets.get(name) !== 0 && !positions.has(name) && contracts.has(name));
+  if (symbol) {
+    const reply = await client.post("/v1/exchange/update/preference", { leverage: margin.leverageOf(contracts.get(symbol), "CROSS"), marginMode: "CROSS", contractName: symbol });
+    const error = sharkError(reply);
+    if (!error) return "CROSS";
+    if (/cross margin is not enabled/i.test(error)) return "ISOLATED";
+    if (!leverageLocked(error)) throw new Error(`${symbol} margin mode: ${error}`);
+  }
+  const held = [...positions.values()];
+  return held.length > 0 && held.every((position) => position.mode === "CROSS") ? "CROSS" : "ISOLATED";
+}
+
+/** What margin.js trades through on one account: the wallet's free margin, orders and margin taken back, each recorded. */
+function marginIo(client, row, equity, allowed) {
+  const send = async (leg, quantity, reduceOnly, detail) => {
+    const fields = { kind: "order", symbol: leg.symbol, side: quantity > 0 ? "BUY" : "SELL", quantity: Math.abs(quantity), price: leg.price, notionalUsd: Math.abs(quantity) * leg.price, equity };
+    try {
+      await place(client, leg.symbol, quantity, leg.contract.quantityPrecision, reduceOnly, allowed);
+      await track(row, { ...fields, ok: true, detail });
+    } catch (error) {
+      await track(row, { ...fields, ok: false, detail: error.message });
+      throw error;
+    } finally {
+      await sleep(150);
+    }
+  };
+  return {
+    send,
+    place: (leg, quantity) => send(leg, quantity, true, "reduce-only"),
+    free: async () => {
+      // Shark allows 60 of these requests a minute, and the last fill has to show in the wallet first.
+      await sleep(600);
+      const wallet = await client.get("/v1/wallet/futures-wallet/details", { marginAsset: "INR" });
+      const error = sharkError(wallet);
+      if (error) throw new Error(error);
+      return margin.freeOf(wallet.body);
+    },
+    takeMargin: async (position, amount) => {
+      try {
+        await margin.takeMargin(client, position, amount);
+        await track(row, { kind: "margin", symbol: position.symbol, equity, ok: true, detail: `took back ${amount} INR of margin` });
+      } catch (error) {
+        await track(row, { kind: "margin", symbol: position.symbol, equity, ok: false, detail: error.message });
+        throw error;
+      }
+    },
+  };
+}
+
+/** The day's orders for an account on fixed leverage (margin.js). Returns the errors, as the other path collects them. */
+async function tradeFixedMargin({ client, row, info, own, targets: book, equity, mode: bookMode }) {
+  const errors = [];
+  const held = new Map([...margin.positionsBySymbol(await positionRows(client))].filter(([symbol, position]) => position.qty !== 0 && (own.has(symbol) || book.has(symbol))));
+  const mode = await marginModeOf(client, book, held, info.contracts);
+  const { scale, targets } = margin.fitBook(book, info.contracts, mode);
+  const symbols = [...new Set([...targets.keys(), ...held.keys()])];
+  const allowed = new Set(symbols);
+  const prices = new Map(await mapPool(symbols, 4, async (symbol) => [symbol, await lastClose(symbol).catch(() => null)]));
+  const { closes, opens, skipped } = margin.planLegs({ targets, positions: held, prices, contracts: info.contracts, equity, rate: info.rate, mode, band: RULES.rebalanceBand, reduceOnly: bookMode === "reduce_only" });
+  for (const { symbol, reason, error } of skipped) {
+    if (error) errors.push(`${symbol}: ${reason}, not traded`);
+    await track(row, { kind: "skip", symbol, equity, ok: false, detail: reason });
+  }
+  const io = marginIo(client, row, equity, allowed);
+  const failed = await margin.sendCloses(closes, info.rate, io);
+  errors.push(...failed.values());
+
+  // A coin whose old position is still (partly) open is not opened again on top of it.
+  const ready = opens.filter((leg) => !failed.has(leg.symbol));
+  const fit = margin.fitOpens(ready, ready.length ? await io.free() : 0, info.rate);
+  if (scale < 1 || fit.scale < 1) {
+    await track(row, { kind: "margin", equity, ok: true, detail: `${mode.toLowerCase()} margin: book at ${(scale * 100).toFixed(0)}%, increases at ${(fit.scale * 100).toFixed(0)}% of plan` });
+  }
+  const state = { mode: mode === "CROSS" ? "CROSS" : "LEVERAGE_ONLY" };
+  for (const leg of fit.opens) {
+    const quantity = Math.abs(leg.delta);
+    if (quantity < leg.contract.minQty || quantity * leg.price < leg.contract.minNotional || !(quantity > 0)) {
+      await track(row, { kind: "skip", symbol: leg.symbol, quantity, price: leg.price, equity, ok: false, detail: "below Shark's minimum order" });
+      continue;
+    }
+    try {
+      if (leg.fresh) {
+        const problem = await setLeverage(client, leg.symbol, leg.leverage, state);
+        // Never opened at a leverage that could not be set: that is how the margin ran out.
+        if (problem) throw new Error(`${leg.symbol} leverage: ${problem}`);
+      }
+      await io.send(leg, leg.delta, false, null);
+    } catch (error) {
+      errors.push(error.message);
+    }
+  }
+  return { errors, mode: state.mode };
+}
+
+/** `flatten` for an account on fixed leverage: the same closes, in slices when there is too little free margin. */
+async function flattenInSlices(client, info, row, own) {
+  const held = [...margin.positionsBySymbol(await positionRows(client)).values()].filter((position) => position.qty !== 0 && own.has(position.symbol) && info.contracts.has(position.symbol));
+  const legs = [];
+  const failures = [];
+  for (const position of held) {
+    const price = await lastClose(position.symbol).catch(() => null);
+    if (price > 0) legs.push({ symbol: position.symbol, delta: -position.qty, price, contract: info.contracts.get(position.symbol), position });
+    else failures.push(`${position.symbol}: no price`);
+  }
+  const failed = await margin.sendCloses(legs, info.rate, marginIo(client, row, null, new Set(held.map((position) => position.symbol))));
+  failures.push(...failed.values());
+  if (failures.length) throw new Error(`Some positions did not close: ${failures.join("; ")}`);
+  return [];
 }
 
 /**
@@ -345,6 +467,11 @@ async function rebalanceAccount(id, { book: passBook = null, skip: passSkip = nu
         }
         targets.set(symbol, (targets.get(symbol) || 0) + weight);
       }
+    }
+
+    if (margin.fixedMarginOn(id)) {
+      const run = await tradeFixedMargin({ client, row, info, own, targets, equity, mode: book.mode });
+      return await finish(run.errors, run.mode);
     }
 
     const positions = await openPositions(client);
@@ -478,22 +605,26 @@ async function rebalanceAccount(id, { book: passBook = null, skip: passSkip = nu
       await sleep(150);
     }
 
-    await store.markRun(id, {
-      peakEquity: peak,
-      lastRebalanceDay: errors.length ? row.last_rebalance_day : today,
-      halted: false,
-      lastError: errors.length ? errors.join("; ") : null,
-      // Same rule as the day marker: the book counts as traded only when the run had no errors.
-      lastBookDate: errors.length ? null : book.decisionDate,
-    });
-    console.log(`rebalance ${id} book=${book.tradeDate} ${book.mode} mode=${marginState.mode} errors=${errors.length}`);
-    await track(row, {
-      kind: "rebalance",
-      equity,
-      ok: errors.length === 0,
-      detail: `finished book=${book.tradeDate} ${book.mode} mode=${marginState.mode} errors=${errors.length}`,
-    });
-    return { date: book.tradeDate, mode: book.mode, weights: book.weights, equity, errors };
+    return await finish(errors, marginState.mode);
+
+    async function finish(errors, marginMode) {
+      await store.markRun(id, {
+        peakEquity: peak,
+        lastRebalanceDay: errors.length ? row.last_rebalance_day : today,
+        halted: false,
+        lastError: errors.length ? errors.join("; ") : null,
+        // Same rule as the day marker: the book counts as traded only when the run had no errors.
+        lastBookDate: errors.length ? null : book.decisionDate,
+      });
+      console.log(`rebalance ${id} book=${book.tradeDate} ${book.mode} mode=${marginMode} errors=${errors.length}`);
+      await track(row, {
+        kind: "rebalance",
+        equity,
+        ok: errors.length === 0,
+        detail: `finished book=${book.tradeDate} ${book.mode} mode=${marginMode} errors=${errors.length}`,
+      });
+      return { date: book.tradeDate, mode: book.mode, weights: book.weights, equity, errors };
+    }
   } catch (error) {
     console.error(`rebalance ${id} failed: ${error.message}`);
     const saved = await store.getAccount(id).catch(() => null);
