@@ -213,3 +213,42 @@ test("RERUN_ACCOUNTS trades one account's finished day once more, for that day o
   }
   process.env.RERUN_ACCOUNTS = "";
 });
+
+/** ICP on 2026-12-26: 4 coins were $5.89 at the daily close and $5.67 at the price then, under Shark's $5.75. */
+const DIPPED = { ...COINS, ICPUSDT: { price: 1.473, live: 1.417, precision: 0, minQty: 1 } };
+const SMALL_BOOK = { ENA: 0.6, LIT: 0.6, ONDO: -0.6, ICP: -0.12 };
+
+test("an order Shark finds too small at the current price is skipped: no error, the rest trades, the day is done", async () => {
+  const shark = fakeShark({ free: 5_000, coins: DIPPED });
+  const { row, activity } = account();
+  assert.deepEqual((await run(SMALL_BOOK)).errors, []);
+  assert.deepEqual(shark.refused, ["ICPUSDT: Order quantity is out of range"], "it was sent, and refused");
+  assert.deepEqual([...shark.positions.keys()].sort(), ["ENAUSDT", "LITUSDT", "ONDOUSDT"]);
+  assert.equal(row.marks.lastRebalanceDay, rb.utcDay());
+  assert.deepEqual(activity.filter((e) => e.symbol === "ICPUSDT").map((e) => [e.kind, e.ok, e.detail]), [["skip", false, "below Shark's minimum order at the current price"]]);
+});
+
+test("a position too small to close stays as it is: nothing opened on top of it, no close-all, the day is done", async () => {
+  for (const book of [SMALL_BOOK, { ...SMALL_BOOK, ICP: 0.12 }, { ENA: 0.6, LIT: 0.6, ONDO: -0.6 }]) {
+    const shark = fakeShark({ free: 4_700, coins: DIPPED, positions: [{ symbol: "ICPUSDT", qty: -4, leverage: 2 }] });
+    const { row } = account({ id: "ccccccc1", traded: ["ICPUSDT"] });
+    assert.deepEqual((await run(book)).errors, []);
+    assert.deepEqual([shark.positions.get("ICPUSDT").qty, shark.closeAlls, shark.positions.size], [-4, 0, 4]);
+    assert.equal(row.marks.lastRebalanceDay, rb.utcDay());
+  }
+});
+
+test("the same refusal of an order well above the minimum is still an error, and the day stays open", async () => {
+  const shark = fakeShark({ free: 5_000, coins: { ...DIPPED, ONDOUSDT: { price: 0.16, live: 0.01, precision: 1 } } });
+  const { row } = account();
+  assert.deepEqual((await run(SMALL_BOOK)).errors, ["ONDOUSDT: Order quantity is out of range"]);
+  assert.equal(shark.positions.size, 2);
+  assert.notEqual(row.marks.lastRebalanceDay, rb.utcDay());
+});
+
+test("closing an account for good still reports a position too small to close", async () => {
+  const shark = fakeShark({ free: 4_700, coins: DIPPED, positions: [{ symbol: "ICPUSDT", qty: -4, leverage: 2 }] });
+  account({ id: "ccccccc2", traded: ["ICPUSDT"] });
+  await assert.rejects(rb.flattenAccount(ID), /did not close: ICPUSDT: Order quantity is out of range/);
+  assert.equal(shark.positions.size, 1);
+});

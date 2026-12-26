@@ -8,10 +8,11 @@ const FEE = 0.0006;
 /**
  * @param {object} s
  * @param {number} s.free          free margin, INR
- * @param {Record<string, {price:number, minNotional?:number, maxLeverage?:number, precision?:number, suspended?:boolean}>} s.coins
+ * @param {Record<string, {price:number, live?:number, minNotional?:number, maxLeverage?:number, precision?:number, suspended?:boolean}>} s.coins
  * @param {Array<{symbol:string, qty:number, leverage:number, entry?:number}>} s.positions  qty signed
  * @param {boolean} s.cross        cross margin enabled
  * @param {string} s.closeAll      what close-all does: "ok", "refuse", or "stuck" (accepted, nothing closes)
+ * A coin's `price` is its last daily close; `live`, when given, is the price now, which Shark checks its minimum order at.
  * @param {number} s.stale         after a close-all: one true wallet, then this many from before it
  * @param {number} s.reduceRatio   the share of a position's margin that reduce-margin gives back; 0 refuses
  */
@@ -31,7 +32,7 @@ function fakeShark({ free, coins, positions = [], cross = false, rate = 100, red
     const refuse = (message) => { state.refused.push(`${symbol}: ${message}`); return [400, { message }]; };
     const coin = coins[symbol];
     if (coin.suspended) return refuse(`New order placement suspended for ${symbol}.`);
-    if (quantity * coin.price < (coin.minNotional ?? 5.75)) return refuse("Order quantity is out of range");
+    if (quantity * (coin.live ?? coin.price) < (coin.minNotional ?? 5.75)) return refuse("Order quantity is out of range");
     const p = state.positions.get(symbol);
     const leverage = p ? p.leverage : state.leverage[symbol] || 1;
     const need = (quantity * coin.price * rate) / leverage;

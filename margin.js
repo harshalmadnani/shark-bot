@@ -127,10 +127,12 @@ function sliceOf(leg, free, rate) {
 /**
  * Sends the closes, whatever the free margin. `io`: free() reads the free margin (INR), place(leg, signed quantity)
  * sends one reduce-only order, takeMargin(position, INR) takes margin back; the last two throw when Shark refuses.
- * Returns the symbols not fully closed, with why.
+ * Returns, by symbol with why: `failed`, not fully closed, and `small`, left open because Shark refused the whole rest
+ * as below its minimum order (error.tooSmall). A small one is not an error: nothing can be sent for it.
  */
 async function sendCloses(legs, rate, io) {
   const failed = new Map();
+  const small = new Map();
   const waiting = [];
   for (const leg of legs) {
     const smallest = Math.max(leg.contract.minQty, leg.contract.minNotional / leg.price);
@@ -177,14 +179,14 @@ async function sendCloses(legs, rate, io) {
         if (factor < 0.2) break;
       } else {
         waiting.splice(waiting.indexOf(leg), 1);
-        failed.set(leg.symbol, error.message);
+        (error.tooSmall && quantity >= Math.abs(leg.delta) ? small : failed).set(leg.symbol, error.message);
       }
     }
   }
   for (const leg of waiting) failed.set(leg.symbol, `${leg.symbol}: not closed, too little free margin on Shark`);
   // A refused margin take is only a reason when something stayed open.
   if (!waiting.length) for (const key of [...failed.keys()]) if (key.endsWith(" margin")) failed.delete(key);
-  return failed;
+  return { failed, small };
 }
 
 /** The increases, all scaled by the same factor when their margin is more than the free margin allows. */

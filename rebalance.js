@@ -296,7 +296,10 @@ function marginIo(client, row, equity, allowed, rate) {
       await place(client, leg.symbol, quantity, leg.contract.quantityPrecision, reduceOnly, allowed);
       await track(row, { ...fields, ok: true, detail });
     } catch (error) {
-      await track(row, { ...fields, ok: false, detail: error.message });
+      // Orders are valued at the last daily close, Shark checks its minimum at the price now: when a coin has fallen
+      // since, an order just above the minimum is refused (2026-12-26: 4 ICP, $5.89 at the close, $5.67 by then, minimum $5.75).
+      error.tooSmall = /quantity is out of range/i.test(error.message) && fields.notionalUsd < 2 * leg.contract.minNotional;
+      await track(row, { ...fields, kind: error.tooSmall ? "skip" : "order", ok: false, detail: error.tooSmall ? "below Shark's minimum order at the current price" : error.message });
       throw error;
     } finally {
       await sleep(150);
@@ -382,7 +385,7 @@ async function tradeFixedMargin(run) {
     await track(row, { kind: "skip", symbol, equity, ok: false, detail: reason });
   }
   const io = marginIo(client, row, equity, allowed, info.rate);
-  const failed = await margin.sendCloses(closes, info.rate, io);
+  const { failed, small } = await margin.sendCloses(closes, info.rate, io);
   if (failed.size && io.closed === 0 && bookMode !== "reduce_only" && margin.closeAllOn(row.id)) {
     try {
       if (await closeEverything({ client, row, own, prices, equity, io })) return await tradeFixedMargin({ ...run, closedAll: true });
@@ -394,7 +397,7 @@ async function tradeFixedMargin(run) {
   errors.push(...failed.values());
 
   // A coin whose old position is still (partly) open is not opened again on top of it.
-  const ready = opens.filter((leg) => !failed.has(leg.symbol));
+  const ready = opens.filter((leg) => !failed.has(leg.symbol) && !small.has(leg.symbol));
   let free = ready.length ? await io.free() : 0;
   // Just after a close-all Shark still answers now and then with the wallet from before it (2026-12-26: free 4,047 INR,
   // then next to nothing two seconds later). Everything is closed, so read again until the money shows as free.
@@ -423,7 +426,7 @@ async function tradeFixedMargin(run) {
       await io.send(leg, leg.delta, false, null);
       opened += 1;
     } catch (error) {
-      errors.push(error.message);
+      if (!error.tooSmall) errors.push(error.message);
     }
   }
   // Holding nothing for want of free margin is not a finished day: the next pass tries again.
@@ -441,8 +444,9 @@ async function flattenInSlices(client, info, row, own) {
     if (price > 0) legs.push({ symbol: position.symbol, delta: -position.qty, price, contract: info.contracts.get(position.symbol), position });
     else failures.push(`${position.symbol}: no price`);
   }
-  const failed = await margin.sendCloses(legs, info.rate, marginIo(client, row, null, new Set(held.map((position) => position.symbol)), info.rate));
-  failures.push(...failed.values());
+  const { failed, small } = await margin.sendCloses(legs, info.rate, marginIo(client, row, null, new Set(held.map((position) => position.symbol)), info.rate));
+  // Here everything must close, so a position too small for Shark is still reported as left open.
+  failures.push(...failed.values(), ...small.values());
   if (failures.length) throw new Error(`Some positions did not close: ${failures.join("; ")}`);
   return [];
 }
